@@ -16,3 +16,5 @@ compile_commands.json
 .cache
 .cursorrules
 CLAUDE.md
+trace_gen_log.log
+buildlog.txt
