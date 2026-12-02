@@ -10,6 +10,7 @@ import common
 import math
 import yaml
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 millnames = ["", " K", " M", " B", " T"]
 
@@ -91,6 +92,84 @@ def to_number(s):
 
 
 this_directory = os.path.dirname(os.path.realpath(__file__)) + "/"
+
+
+def find_per_kernel_dirs(output_dir):
+    """Find per-kernel subdirectories created by run_simulations.py --per-kernel option."""
+    per_kernel_base = os.path.join(output_dir, "per-kernel")
+    if not os.path.isdir(per_kernel_base):
+        return []
+    kernel_dirs = []
+    for name in os.listdir(per_kernel_base):
+        kernel_path = os.path.join(per_kernel_base, name)
+        if os.path.isdir(kernel_path) and name.startswith("kernel-"):
+            kernel_dirs.append((name, kernel_path))
+    # Sort by kernel number for consistent ordering
+    kernel_dirs.sort(key=lambda x: int(x[0].replace("kernel-", "")) if x[0].replace("kernel-", "").isdigit() else 0)
+    return kernel_dirs
+
+
+def find_latest_outfile(directory):
+    """Find the most recent .o* output file in a directory."""
+    all_outfiles = [
+        os.path.join(directory, f)
+        for f in os.listdir(directory)
+        if re.match(r".*\.o[0-9]+", f)
+    ]
+    if len(all_outfiles) != 0:
+        return max(all_outfiles, key=os.path.getmtime)
+    return None
+
+
+def _worker_per_kernel_dir(kernel_dir, stats_to_pull):
+    """Parse one per-kernel directory output file (reverse scan for final stats);
+    also returns the CUDA kernel name it simulated (None if not printed)."""
+    outfile = find_latest_outfile(kernel_dir)
+    if outfile is None:
+        return None, False, 0, 0, None
+    BYTES_TO_READ = int(250 * 1024 * 1024)
+    fsize = os.stat(outfile).st_size
+    local_bytes = min(fsize, BYTES_TO_READ)
+    with open(outfile) as f:
+        if fsize > BYTES_TO_READ:
+            f.seek(fsize - BYTES_TO_READ)
+        lines = f.readlines()
+
+    # Check for GPGPU-Sim exit string to detect incomplete simulations
+    SIM_EXIT_STRING = r"GPGPU-Sim: \*\*\* exit detected \*\*\*"
+    exit_success = False
+    MAX_LINES = 10000
+    count = 0
+    for line in reversed(lines):
+        count += 1
+        if count >= MAX_LINES:
+            break
+        if re.match(SIM_EXIT_STRING, line):
+            exit_success = True
+            break
+
+    cuda_name = None
+    for line in lines:
+        m = re.match(r"kernel_name\s+=\s+(.*)", line)
+        if m:
+            cuda_name = m.group(1).strip()
+            break
+
+    stat_entries = {}
+    stat_found = set()
+    for line in reversed(lines):
+        for stat_name, (token, statType) in stats_to_pull.items():
+            if stat_name in stat_found:
+                continue
+            m = token.search(line.rstrip())
+            if m is not None:
+                stat_found.add(stat_name)
+                stat_entries[stat_name] = m.group(1).strip()
+        if len(stat_found) == len(stats_to_pull):
+            break
+    del lines
+    return stat_entries, exit_success, 1, local_bytes, cuda_name
+
 
 # *********************************************************--
 # main script start
@@ -191,6 +270,22 @@ parser.add_option(
     help="instread of apps as rows in the csv, make configs as rows.",
 )
 parser.add_option(
+    "--per-kernel-dirs",
+    dest="per_kernel_dirs",
+    action="store_true",
+    help="Look for per-kernel subdirectories (per-kernel/kernel-N/) created by "
+    "run_simulations.py --per-kernel option. Each kernel directory is treated "
+    "as a separate simulation instance.",
+)
+parser.add_option(
+    "-j",
+    "--threads",
+    dest="num_threads",
+    type="int",
+    default=32,
+    help="Number of parallel workers for file parsing (default: 32)",
+)
+parser.add_option(
     "-I",
     "--ignore_failures",
     dest="ignore_failures",
@@ -212,6 +307,20 @@ parser.add_option(
     help="Prefix of the per-DRAM DRAMsim3 output directories inside each run directory"
     + " (the value of -gpgpu_dramsim3_output_dir, followed by the DRAM index)."
     + " If they are found, their stats are added to the csv.",
+)
+parser.add_option(
+    "--strict",
+    dest="strict",
+    action="store_true",
+    help="Exit 1 (after printing the stats) if any expected simulation has no output "
+    "directory, no output file or no GPGPU-Sim terminating string",
+)
+parser.add_option(
+    "--allow-oom",
+    dest="allow_oom",
+    action="store_true",
+    help="With --strict, -N (the launch's logfile) and Slurm: a simulation whose every "
+    "failed job was killed for memory (common.oom_killed) is a warning, not a failure",
 )
 (options, args) = parser.parse_args()
 options.logfile = options.logfile.strip()
@@ -263,7 +372,7 @@ if options.configs_list != "" and options.benchmark_list != "":
         a, b, exe_name, args_list = app
         for argpair in args_list:
             args = argpair["args"]
-            apps_and_args.append(os.path.join(exe_name, common.get_argfoldername(args)))
+            apps_and_args.append(os.path.join(exe_name, common.get_argfoldername(argpair)))
     for config, params, gpuconf_file in common.gen_configs_from_list(
         options.configs_list.split(",")
     ):
@@ -331,18 +440,85 @@ else:
                     added_apps.add(app_and_args)
                 specific_jobIds[config + app_and_args] = (jobId, jobname)
 
+# (app_and_args, config) -> "ok" or why its stats are missing
+sim_status = {}
+
+
+# (app_and_args, config) -> per-kernel dirs that failed
+failed_kernels = {}
+
+
+def sim_problem(app_and_args, config, reason, path, kernel_name=None):
+    print("WARNING - {0}: {1}".format(reason, path), file=sys.stderr)
+    if sim_status.get((app_and_args, config)) == "ok":
+        sim_status[(app_and_args, config)] = reason
+    if kernel_name:
+        failed_kernels.setdefault((app_and_args, config), []).append(kernel_name)
+
+
+def launched_job_ids(sim_name):
+    """{(config, app_and_args, kernel or None): job id} of launch sim_name's newest logfile."""
+    logdir = this_directory + "../job_launching/logfiles/"
+    logs = [os.path.join(logdir, f) for f in os.listdir(logdir) if re.match(r"sim_log\.{0}\..*".format(re.escape(sim_name)), f)]
+    if not logs:
+        exit('Could not find logfiles for job with the name "{0}"'.format(sim_name))
+    ids = {}
+    for line in open(max(logs, key=os.path.getmtime)):
+        fields = line.split()
+        if len(fields) != 6:
+            continue
+        _, jobId, app, args, config, _ = fields
+        m = re.match(r"(.*)/(kernel-[^/]+)$", args)
+        base, kernel = (m.group(1), m.group(2)) if m else (args, None)
+        ids[(config, os.path.join(app.replace("/", "_"), base), kernel)] = jobId
+    return ids
+
+
+def sim_oom_killed(app_and_args, config, job_ids):
+    """True if every failed job of this simulation was killed for memory."""
+    kernels = failed_kernels.get((app_and_args, config)) or [None]
+    ids = [job_ids.get((config, app_and_args, k)) for k in kernels]
+    if None in ids:
+        return False
+    outcomes = common.slurm_outcomes(ids)
+    if outcomes is None:
+        return False
+    for k, jid in zip(kernels, ids):
+        run_dir = os.path.join(options.run_dir, app_and_args, config)
+        if k:
+            run_dir = os.path.join(run_dir, "per-kernel", k)
+        logs = [os.path.join(run_dir, f) for f in os.listdir(run_dir)
+                if re.search(r"\.[oe]" + re.escape(jid) + "$", f)] if os.path.isdir(run_dir) else []
+        if not common.oom_killed(outcomes.get(jid), common.tail_text(logs)):
+            return False
+    return True
+
+
 all_named_kernels = {}
+# per-kernel-dirs work items: (kernel_name, kernel_dir, app_and_args, config)
+pkd_work = []
+# normal outfile work items: collected inline below
 for idx, app_and_args in enumerate(apps_and_args):
     all_named_kernels[app_and_args] = []
     for config in configs:
         # now get the right output file
         output_dir = os.path.join(options.run_dir, app_and_args, config)
+        # with -N/-l, only the app/config pairs the logfile launched are expected
+        if not specific_jobIds or config + app_and_args in specific_jobIds:
+            sim_status[(app_and_args, config)] = "ok"
         if not os.path.isdir(output_dir):
-            print(
-                "WARNING the outputdir " + output_dir + " does not exist",
-                file=sys.stderr,
-            )
+            sim_problem(app_and_args, config, "no output dir", output_dir)
             continue
+
+        # Handle per-kernel directories mode — collect work items for parallel processing
+        if options.per_kernel_dirs:
+            kernel_dirs = find_per_kernel_dirs(output_dir)
+            if len(kernel_dirs) == 0:
+                sim_problem(app_and_args, config, "no per-kernel dirs", output_dir)
+                continue
+            for kernel_name, kernel_dir in kernel_dirs:
+                pkd_work.append((kernel_name, kernel_dir, app_and_args, config))
+            continue  # Skip normal processing for per-kernel-dirs mode
 
         if config + app_and_args in specific_jobIds:
             jobId, jobname = specific_jobIds[config + app_and_args]
@@ -362,12 +538,13 @@ for idx, app_and_args in enumerate(apps_and_args):
             if len(all_outfiles) != 0:
                 outfile = max(all_outfiles, key=os.path.getmtime)
             else:
+                sim_problem(app_and_args, config, "no output file", output_dir)
                 continue
 
         stat_found = set()
 
         if not os.path.isfile(outfile):
-            print("WARNING - " + outfile + " does not exist", file=sys.stderr)
+            sim_problem(app_and_args, config, "no output file", outfile)
             continue
 
         # Do a quick 100-line pass to get the GPGPU-Sim Version number
@@ -415,12 +592,7 @@ for idx, app_and_args in enumerate(apps_and_args):
         f.close()
 
         if not exit_success:
-            print(
-                "WARNING - Detected that {0} does not contain a terminating string from GPGPU-Sim. The output is potentially invalid".format(
-                    outfile
-                ),
-                file=sys.stderr,
-            )
+            sim_problem(app_and_args, config, "no GPGPU-Sim terminating string", outfile)
             if not options.ignore_failures:
                 continue
 
@@ -574,6 +746,50 @@ for idx, app_and_args in enumerate(apps_and_args):
 # if options.per_kernel and not options.kernel_instance:
 #    stats_yaml['collect'].append("k-count")
 
+# Phase 2: Process per-kernel-dirs work items in parallel
+if pkd_work:
+    num_threads = options.num_threads
+    print(
+        "Processing {0} per-kernel dirs with {1} workers...".format(len(pkd_work), num_threads),
+        file=sys.stderr,
+    )
+    with ProcessPoolExecutor(max_workers=num_threads) as executor:
+        futures = [
+            executor.submit(_worker_per_kernel_dir, kernel_dir, stats_to_pull)
+            for (_, kernel_dir, _, _) in pkd_work
+        ]
+        # Collect results in submission order (preserves kernel ordering)
+        occurrences = {}
+        for (dir_name, kernel_dir, app_and_args, config), future in zip(pkd_work, futures):
+            stat_entries, exit_success, fp, bp, cuda_name = future.result()
+            # Name the column as the normal mode does (<kernel>[--<occurrence>]) so
+            # it pairs with the hardware rows; without output, keep the dir name
+            kernel_name = dir_name
+            if cuda_name:
+                kernel_name = cuda_name
+                if options.kernel_instance:
+                    key = (app_and_args, config, cuda_name)
+                    occurrences[key] = occurrences.get(key, -1) + 1
+                    kernel_name += "--" + str(occurrences[key])
+            # Register the kernel before any skip below: a failed kernel keeps
+            # its column (printed as NA) instead of shifting every later one
+            if kernel_name not in all_named_kernels[app_and_args]:
+                all_named_kernels[app_and_args].append(kernel_name)
+            if stat_entries is None:
+                sim_problem(app_and_args, config, "no output file", kernel_dir, dir_name)
+                continue
+            if not exit_success:
+                sim_problem(
+                    app_and_args, config, "no GPGPU-Sim terminating string", kernel_dir, dir_name
+                )
+                if not options.ignore_failures:
+                    continue
+            for stat_name, number in stat_entries.items():
+                stat_map[kernel_name + app_and_args + config + stat_name] = number
+            files_parsed += fp
+            bytes_parsed += bp
+
+# CHIPLET_ACC stats are NOT merged into GLOBAL_ACC — correlation uses GLOBAL only
 
 # Print any stats that do not make sense on a per-kernel basis ever (like GPGPU-Sim Build)
 all_kernels = {}
@@ -650,3 +866,26 @@ print(
     ),
     file=sys.stderr,
 )
+
+if options.strict:
+    failed = [(k, st) for k, st in sim_status.items() if st != "ok"]
+    if len(sim_status) == 0:
+        exit("ERROR --strict: no simulations expected; check -B/-C/-N")
+    if failed and options.allow_oom:
+        if not options.sim_name:
+            exit("ERROR --allow-oom needs -N: the launch's logfile has the job ids")
+        job_ids = launched_job_ids(options.sim_name)
+        oom = [(k, st) for k, st in failed if sim_oom_killed(k[0], k[1], job_ids)]
+        for (a, c), st in oom:
+            kernels = failed_kernels.get((a, c))
+            print("WARNING --strict: {0} {1}: OOM-killed ({2}), not a failure".format(
+                c, a, ", ".join(kernels) if kernels else st), file=sys.stderr)
+        failed = [f for f in failed if f not in oom]
+    if failed:
+        for (a, c), st in failed:
+            print("ERROR --strict: {0} {1}: {2}".format(c, a, st), file=sys.stderr)
+        exit(
+            "ERROR --strict: {0} of {1} simulations have no valid output".format(
+                len(failed), len(sim_status)
+            )
+        )

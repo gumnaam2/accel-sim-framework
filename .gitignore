@@ -1,6 +1,7 @@
 env-setup/
 gpu-app-collection/
 hw_run/
+hw_run*
 sim_run_*
 *.DS_Store*
 *.csv
@@ -18,3 +19,8 @@ compile_commands.json
 CLAUDE.md
 trace_gen_log.log
 buildlog.txt
+
+# LLM tools
+.claude
+CLAUDE.md
+.cursor
