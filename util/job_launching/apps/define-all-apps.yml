@@ -1097,3 +1097,14 @@ vllm:
             - args: # defualt is llama-7b model , pass model name to use other models
               accel-sim-mem: 10G
 
+bert_inference:
+    exec_dir: "$ACCELSIM_ROOT/util/workloads"
+    data_dirs: ""
+    execs:
+        - inference_bert.sh:
+            # batch_size=32, seq_len=256
+            - args: 32 256
+              accel-sim-mem: 20G
+            # batch_size=32, seq_len=512 (BERT max)
+            - args: 32 512
+              accel-sim-mem: 20G

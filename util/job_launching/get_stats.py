@@ -29,6 +29,67 @@ def millify(n):
     return "{:.3f}{}".format(n / 10 ** (3 * millidx), millnames[millidx])
 
 
+# ---------------------------------------------------------------------------
+# DRAMsim3 support.
+# When GPGPU-Sim runs with DRAMsim3 as the DRAM model, the DRAM reads/writes are
+# handled inside the DRAMsim3 wrapper, so GPGPU-Sim's own "total dram reads/writes"
+# stay 0. DRAMsim3 writes its own stats to <run_dir>/<prefix><N>/dramsim3.txt, one
+# directory per DRAMsim3 instance (one per memory partition).
+# ---------------------------------------------------------------------------
+# DRAMsim3 stats that are summed over all instances and reported in the original
+# GPGPU-Sim DRAM rows. Key = regex matching the stat name in the stats yml.
+DRAMSIM3_SUMMED_STATS = {
+    r"^total dram reads": "num_reads_done",
+    r"^total dram writes": "num_writes_done",
+}
+DRAMSIM3_TXT = "dramsim3.txt"
+_dramsim3_stat_re = re.compile(r"^\s*([A-Za-z0-9_.\[\]\-]+)\s*=\s*(\S+)")
+_dramsim3_chan_re = re.compile(r"Statistics of Channel\s+(\d+)")
+
+
+def parse_dramsim3_txt(path):
+    """Returns an ordered list of (stat_name, raw_value_string), exactly as DRAMsim3 printed them."""
+    stats = []
+    channel = 0
+    with open(path) as f:
+        for line in f:
+            chan_match = _dramsim3_chan_re.search(line)
+            if chan_match:
+                channel = int(chan_match.group(1))
+                continue
+            m = _dramsim3_stat_re.match(line)
+            if m:
+                name = m.group(1)
+                if channel != 0:  # only happens if one file holds several channels
+                    name += ".ch" + str(channel)
+                stats.append((name, m.group(2)))
+    return stats
+
+
+def collect_dramsim3(output_dir, prefix):
+    """Returns {dram_index: [(stat, value), ...]} for every <prefix><N> dir in output_dir."""
+    dram_re = re.compile(r"^" + re.escape(prefix) + r"(\d*)$")
+    found = {}
+    for d in os.listdir(output_dir):
+        m = dram_re.match(d)
+        full = os.path.join(output_dir, d)
+        if not (m and os.path.isdir(full)):
+            continue
+        txt = os.path.join(full, DRAMSIM3_TXT)
+        if not os.path.isfile(txt):
+            print("WARNING - " + txt + " does not exist", file=sys.stderr)
+            continue
+        found[int(m.group(1)) if m.group(1) else 0] = parse_dramsim3_txt(txt)
+    return found
+
+
+def to_number(s):
+    try:
+        return int(s)
+    except ValueError:
+        return float(s)
+
+
 this_directory = os.path.dirname(os.path.realpath(__file__)) + "/"
 
 # *********************************************************--
@@ -143,6 +204,15 @@ parser.add_option(
     action="store_true",
     help="Print the averages for each statistic",
 )
+parser.add_option(
+    "-D",
+    "--dramsim3_prefix",
+    dest="dramsim3_prefix",
+    default="dramsim3_out",
+    help="Prefix of the per-DRAM DRAMsim3 output directories inside each run directory"
+    + " (the value of -gpgpu_dramsim3_output_dir, followed by the DRAM index)."
+    + " If they are found, their stats are added to the csv.",
+)
 (options, args) = parser.parse_args()
 options.logfile = options.logfile.strip()
 options.run_dir = options.run_dir.strip()
@@ -169,6 +239,7 @@ options.stats_yml = common.file_option_test(
     this_directory,
 )
 stat_map = {}
+dramsim3_tables = {}  # (app_and_args, config) -> {dram_index: [(stat, value)]}
 configs = []
 apps_and_args = []
 exes_and_args = []
@@ -474,6 +545,30 @@ for idx, app_and_args in enumerate(apps_and_args):
                             stat_map[
                                 current_kernel + app_and_args + config + stat_name
                             ] = (float(number) - stat_last_kernel)
+
+        # DRAMsim3 stats (only present if DRAMsim3 was the DRAM model for this run)
+        drams = collect_dramsim3(output_dir, options.dramsim3_prefix)
+        if drams:
+            dramsim3_tables[(app_and_args, config)] = drams
+            if options.per_kernel:
+                print(
+                    "NOTE: DRAMsim3 stats are only available for the whole run, not per kernel."
+                    + " Not updating the DRAM read/write rows for "
+                    + app_and_args,
+                    file=sys.stderr,
+                )
+            else:
+                for stat_re, dram_stat in DRAMSIM3_SUMMED_STATS.items():
+                    total = 0
+                    for idx_d, stats_list in drams.items():
+                        vals = [v for n, v in stats_list if n == dram_stat]
+                        if vals:
+                            total += to_number(vals[0])
+                    for stat_name in stats_to_pull:
+                        if re.match(stat_re, stat_name):
+                            stat_map[
+                                "final_kernel" + app_and_args + config + stat_name
+                            ] = total
 # Just adding this in here since it is a special case and is not parsed like everything else, because you need
 # to read from the beginning not the end
 # if options.per_kernel and not options.kernel_instance:
@@ -519,6 +614,30 @@ for stat_name in (
         options.configs_as_rows,
         options.do_averages,
     )
+
+# DRAMsim3: one block per app/config, one row per DRAMsim3 stat, one column per DRAM instance
+for app_and_args in apps_and_args:
+    for config in configs:
+        drams = dramsim3_tables.get((app_and_args, config))
+        if not drams:
+            continue
+        dram_ids = sorted(drams.keys())
+        ncols = len(dram_ids) + 1
+        stat_order = []  # stats in the order DRAMsim3 reports them
+        seen = set()
+        for i in dram_ids:
+            for name, _ in drams[i]:
+                if name not in seen:
+                    seen.add(name)
+                    stat_order.append(name)
+        per_dram = {i: dict(drams[i]) for i in dram_ids}
+        print("")
+        print("-" * 100 + "," * (ncols - 1))
+        print(",".join(["DRAMsim3-per-DRAM-stats", app_and_args, config]
+                       + [""] * (ncols - 3)))
+        print(",".join(["STAT"] + ["DRAM" + str(i) for i in dram_ids]))
+        for name in stat_order:
+            print(",".join([name] + [per_dram[i].get(name, "NA") for i in dram_ids]))
 
 duration = time.time() - start_time
 
