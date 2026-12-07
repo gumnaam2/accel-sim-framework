@@ -70,10 +70,11 @@ PTX:
 # The names here will be appended to the basefile name with hyphens
 #   For example TITANX-L1ON-PTXPLUS
 DRAMSIM3:
-    extra_params: "-gpgpu_use_dramsim3 1 -gpgpu_dramsim3_config_file /home/samiksha/accel-sim-framework/gpu-simulator/gpgpu-sim/dramsim3_configs/GDDR5_1Gb_x32.ini -gpgpu_dramsim3_output_dir dramsim3_out"
+    extra_params: "-gpgpu_use_dramsim3 1 -gpgpu_dramsim3_output_dir dramsim3_out"
 
 NODRAMSIM3:
-    extra_params: "-gpgpu_use_dramsim3 0 -gpgpu_dramsim3_config_file /home/samiksha/accel-sim-framework/gpu-simulator/gpgpu-sim/dramsim3_configs/GDDR5_1Gb_x32.ini -gpgpu_dramsim3_output_dir dramsim3_out"
+    extra_params: "-gpgpu_use_dramsim3 0 -gpgpu_dramsim3_output_dir dramsim3_out"
+    
 
 MULTI_KERNEL:
     extra_params: "-gpgpu_concurrent_kernel_sm 1"

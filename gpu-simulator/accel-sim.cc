@@ -87,6 +87,7 @@ void accel_sim_framework::simulation_loop() {
       break;
     }
   }
+  m_gpgpu_sim->finalize_dram_stats();
 }
 
 void accel_sim_framework::parse_commandlist() {
